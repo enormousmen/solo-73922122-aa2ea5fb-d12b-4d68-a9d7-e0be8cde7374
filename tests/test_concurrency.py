@@ -70,6 +70,35 @@ def assert_db_invariants(service, topology):
                 "WHERE status='active' AND node_id=?", (r["node_id"],)
             ).fetchone()["s"]
             assert used <= r["memory_total_mb"]
+
+        # 4) swap invariants:
+        #    a) a pending new core is never simultaneously occupied;
+        #    b) a pending old core still belongs to its reservation;
+        #    c) no two pending operations lock the same new core (PK index,
+        #       verified explicitly);
+        #    d) at most one pending operation per reservation.
+        pending = conn.execute(
+            "SELECT * FROM core_swap_operations WHERE status='pending'"
+        ).fetchall()
+        occupied_pks = {r["core_pk"] for r in conn.execute(
+            "SELECT core_pk FROM occupied_cores")}
+        new_locked = [r["new_core_pk"] for r in pending]
+        assert len(new_locked) == len(set(new_locked))
+        assert occupied_pks.isdisjoint(new_locked)
+        per_rsv: dict[str, int] = {}
+        for r in pending:
+            per_rsv[r["reservation_id"]] = per_rsv.get(r["reservation_id"], 0) + 1
+            assert all(v == 1 for v in per_rsv.values())
+            bound = {x["core_pk"] for x in conn.execute(
+                "SELECT core_pk FROM reservation_cores WHERE reservation_id=?",
+                (r["reservation_id"],))}
+            assert r["old_core_pk"] in bound
+            assert r["new_core_pk"] not in bound
+            # old and new on the same node
+            nodes = {x["node_id"] for x in conn.execute(
+                "SELECT node_id FROM cores WHERE core_pk IN (?, ?)",
+                (r["old_core_pk"], r["new_core_pk"]))}
+            assert nodes == {r["node_id"]}
     finally:
         conn.close()
 
@@ -261,3 +290,126 @@ def test_http_concurrent_scramble_with_live_uvicorn(app):
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+def test_concurrent_swaps_on_same_reservation_one_wins(service):
+    # One 1-core reservation on node0; many threads open swaps 0 -> same core.
+    rid = service.create_batch([
+        {"cores": 1, "memory_mb": 256, "node_id": 0}])["containers"][0][
+        "reservation_id"]
+    n = 8
+    barrier = threading.Barrier(n)
+    outcomes: list[str] = []
+    lock = threading.Lock()
+
+    def worker(i):
+        barrier.wait()
+        try:
+            service.create_core_swap(rid, f"op-{i}", 0, 2)
+            with lock:
+                outcomes.append("win")
+        except Exception as exc:  # SwapConflictError / SwapValidationError
+            with lock:
+                outcomes.append(type(exc).__name__)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert outcomes.count("win") == 1
+    assert len(outcomes) == n
+    conn = service._connect()
+    try:
+        pending = conn.execute(
+            "SELECT COUNT(*) c FROM core_swap_operations WHERE status='pending'"
+        ).fetchone()["c"]
+        assert pending == 1
+    finally:
+        conn.close()
+    assert_db_invariants(service, service.topology)
+
+
+def test_concurrent_swaps_race_for_same_free_core(service):
+    # Two reservations bound to cores 0 and 1; both want free core 2.
+    rids = [
+        service.create_batch([
+            {"cores": 1, "memory_mb": 256, "node_id": 0}
+        ])["containers"][0]["reservation_id"]
+        for _ in range(2)
+    ]
+    barrier = threading.Barrier(2)
+    results: dict[str, str] = {}
+    lock = threading.Lock()
+
+    def worker(i):
+        rid = rids[i]
+        old = 0 if i == 0 else 1
+        barrier.wait()
+        try:
+            service.create_core_swap(rid, f"op-{i}", old, 2)
+            with lock:
+                results[rid] = "win"
+        except Exception as exc:
+            with lock:
+                results[rid] = type(exc).__name__
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert list(results.values()).count("win") == 1
+    assert_db_invariants(service, service.topology)
+    # Exactly one pending operation exists and it locks core 2.
+    conn = service._connect()
+    try:
+        rows = conn.execute(
+            "SELECT reservation_id, new_core_pk FROM core_swap_operations "
+            "WHERE status='pending'").fetchall()
+        assert len(rows) == 1
+        locked_pk = rows[0]["new_core_pk"]
+        core_id = conn.execute(
+            "SELECT physical_core_id FROM cores WHERE core_pk=?", (locked_pk,)
+        ).fetchone()["physical_core_id"]
+        assert core_id == 2
+    finally:
+        conn.close()
+
+
+def test_concurrent_swap_and_reserve_respect_locked_core(service):
+    # Reserve cores 0,1; open a pending swap 0 -> 2 (locks core 2).
+    rid = service.create_batch([
+        {"cores": 2, "memory_mb": 512, "node_id": 0}
+    ])["containers"][0]["reservation_id"]
+    service.create_core_swap(rid, "op-lock", 0, 2)
+    # Concurrent 1-core reservations on node0: only core 3 remains bookable,
+    # so exactly one of four racing orders can win.
+    n = 4
+    barrier = threading.Barrier(n)
+    wins = []
+    lock = threading.Lock()
+
+    def worker(i):
+        barrier.wait()
+        try:
+            body = service.create_batch([
+                {"name": f"race-{i}", "cores": 1, "memory_mb": 256,
+                 "node_id": 0}])
+            with lock:
+                wins.append(body["containers"][0]["reservation_id"])
+        except AllocationError:
+            pass
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(wins) == 1
+    winner_cpus = service.get_reservation(wins[0])["logical_cpus"]
+    assert set(winner_cpus) == {3, 11}  # core 3, never the locked core 2
+    assert_db_invariants(service, service.topology)

@@ -78,6 +78,84 @@ class BatchReservationRequest(BaseModel):
 
 StatusFilter = Literal["active", "released", "all"]
 
+# ---------------------------------------------------------------------------
+# Whole-core swap (re-bind one physical core of an active reservation)
+# ---------------------------------------------------------------------------
+
+_SWAP_OP_KEYS = ("operation_id", "op_id", "operation", "op", "ticket_id")
+_OLD_CORE_KEYS = ("old_physical_core_id", "old_core_id", "old_core", "from_core")
+_NEW_CORE_KEYS = ("new_physical_core_id", "new_core_id", "new_core", "to_core")
+_CPUSET_KEYS = ("effective_cpuset", "cpuset", "effective_cpus",
+                "final_cpuset", "reported_cpuset")
+
+
+def _first(d: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+class CoreSwapRequest(BaseModel):
+    """Operator request to replace one whole core on an active reservation."""
+
+    operation_id: str = Field(
+        min_length=1, max_length=64,
+        description="Operator-chosen idempotency key for this swap operation")
+    old_physical_core_id: int = Field(
+        ge=0, description="Physical core currently bound to the reservation")
+    new_physical_core_id: int = Field(
+        ge=0, description="Free whole core on the SAME NUMA node to take instead")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_common_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "operation_id" not in out:
+            val = _first(data, _SWAP_OP_KEYS[1:])
+            if val is not None:
+                out["operation_id"] = val
+        if "old_physical_core_id" not in out:
+            val = _first(data, _OLD_CORE_KEYS[1:])
+            if val is not None:
+                out["old_physical_core_id"] = val
+        if "new_physical_core_id" not in out:
+            val = _first(data, _NEW_CORE_KEYS[1:])
+            if val is not None:
+                out["new_physical_core_id"] = val
+        return out
+
+    @model_validator(mode="after")
+    def _cores_must_differ(self) -> "CoreSwapRequest":
+        if self.old_physical_core_id == self.new_physical_core_id:
+            raise ValueError(
+                "new_physical_core_id must differ from old_physical_core_id")
+        return self
+
+
+class SwapReportRequest(BaseModel):
+    """Runner report of the cpuset that actually took effect for the container."""
+
+    effective_cpuset: str = Field(
+        min_length=1, max_length=256,
+        description="Final effective complete cpuset, kernel syntax "
+                    "(e.g. '0,2,16,18' or '0-1,16-17') or a comma-separated "
+                    "list of logical CPU ids")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_common_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "effective_cpuset" not in out:
+            val = _first(data, _CPUSET_KEYS[1:])
+            if val is not None:
+                out["effective_cpuset"] = val
+        return out
+
 
 def normalize_batch_payload(payload: Any) -> BatchReservationRequest:
     """Accept {"containers": [...]}, a bare list, or one container object."""

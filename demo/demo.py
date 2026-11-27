@@ -15,7 +15,9 @@
   3. 演示超上限(9 个 -> 422)与容量不足(-> 409 整批拒绝、占用不变)；
   4. 用栅栏同时发起 N 个互相竞争的批次，核对恰有算术确定数量的批次成功；
   5. 全局核对 CPU 不重叠、整核线程齐全、节点内存不超卖；
-  6. 释放单个预留单，演示余量精确归还、之前失败的申请随后成功。
+  6. 释放单个预留单，演示余量精确归还、之前失败的申请随后成功；
+  7. 整核换绑全流程：开单、等待期双核扣除查询、回报确认、恢复原绑核、
+     幂等重试与释放拦截、重启后续报。
 
 任何关键断言失败都会以退出码 1 结束。
 """
@@ -368,6 +370,171 @@ def release_demo(cli: Client, tid: int, leftover: int, mem_q: int,
     check("释放不存在的预留单 -> 404", code == 404, f"HTTP {code}")
 
 
+def core_swap_demo(cli: Client, topology: dict) -> None:
+    """整核换绑：待确认双核扣除、确认、恢复原绑核、幂等与拦截规则。"""
+    banner("步骤 5：整核换绑（开单 -> 等待期查余量 -> 回报确认 / 恢复原绑核）")
+
+    # 找一个空闲整核 >=3 的节点：预留 2 整核后还至少剩 1 个空闲新核。
+    _, cap = cli.call("GET", "/capacity")
+    target = next((n for n in cap["nodes"]
+                   if n["physical_cores_free"] >= 3), None)
+    if target is None:
+        print("  没有节点同时具备 >=3 空闲整核，跳过换核演示")
+        return
+    tid = target["node_id"]
+    code, body = cli.call("POST", "/reservations/batch", {"containers": [
+        {"name": "demo-swap", "cores": 2, "memory_mb": 1024,
+         "node_id": tid}]})
+    check("换核演示预留 2 整核成功 (201)", code == 201, f"HTTP {code}")
+    if code != 201:
+        return
+    rsv = body["containers"][0]
+    rid = rsv["reservation_id"]
+    bound_ids = [c["physical_core_id"] for c in rsv["physical_cores"]]
+    old_core = bound_ids[0]
+
+    # 基线在演示预留创建之后抓取：此时节点剩余空闲整核数才是对比基准。
+    _, cap = cli.call("GET", "/capacity")
+    target = next(n for n in cap["nodes"] if n["node_id"] == tid)
+    baseline_free = target["physical_cores_free"]
+    new_core = target["free_physical_core_ids"][0]
+    op_id = f"demo-swap-op-{int(time.time())}"
+    print(f"  reservation={rid} node={tid} 原绑核={bound_ids} "
+          f"原 cpuset={rsv['cpuset']}；换 {old_core} -> {new_core}")
+
+    # 1) 开换核单。
+    code, op = cli.call("POST", f"/reservations/{rid}/core-swaps", {
+        "operation_id": op_id,
+        "old_physical_core_id": old_core,
+        "new_physical_core_id": new_core,
+    })
+    check("换核单创建成功 (201, pending)",
+          code == 201 and op.get("status") == "pending", f"HTTP {code}")
+    print(f"  换核后完整 cpuset(目标): {op.get('target_cpuset')} "
+          f"target_cpus={op.get('target_logical_cpus')}")
+    print(f"  原绑核 cpuset(等待期查询仍显示): {op.get('original_cpuset')}")
+
+    # 2) 等待期：预留查询仍是原绑核，两颗核都从容量扣除。
+    _, got = cli.call("GET", f"/reservations/{rid}")
+    check("等待改绑时预留查询仍显示原绑核",
+          got["cpuset"] == rsv["cpuset"]
+          and (got.get("pending_core_swap") or {}).get("operation_id") == op_id)
+
+    _, cap_pending = cli.call("GET", "/capacity")
+    node_pending = next(n for n in cap_pending["nodes"] if n["node_id"] == tid)
+    check("等待期新旧两颗核都从 /capacity 扣除（空闲 -1）",
+          node_pending["physical_cores_free"] == baseline_free - 1
+          and new_core not in node_pending["free_physical_core_ids"]
+          and node_pending["pending_core_swaps"] == 1,
+          f"free={node_pending['physical_cores_free']} "
+          f"locked_new_core={new_core}")
+
+    # 新批次同样拿不到被锁定的新核。
+    code, _ = cli.call("POST", "/reservations/batch", {"containers": [
+        {"name": "demo-swap-blocked", "cores": node_pending["physical_cores_free"] + 1,
+         "memory_mb": 256, "node_id": tid}]})
+    check("等待期新批次无法使用被锁定的新核 (409)", code == 409, f"HTTP {code}")
+
+    # 3) 待确认期间单笔/整批释放都被拒绝。
+    code, rel = cli.call("POST", f"/reservations/{rid}/release")
+    check("待确认单的单笔释放被整次拒绝 (409)",
+          code == 409 and rel["detail"]["error"] == "pending_swap_blocks_release",
+          f"HTTP {code}")
+    code, brel = cli.call("POST", f"/batches/{rsv['batch_id']}/release")
+    check("涉及待确认单的整批释放被整次拒绝 (409)",
+          code == 409 and brel["detail"]["error"] == "pending_swap_blocks_release",
+          f"HTTP {code}")
+
+    # 4) 同一单只允许一笔待确认操作；同号重试幂等、异参拒绝。
+    code, dup = cli.call("POST", f"/reservations/{rid}/core-swaps", {
+        "operation_id": "demo-swap-second",
+        "old_physical_core_id": bound_ids[1],
+        "new_physical_core_id": new_core,
+    })
+    check("同一单第二笔待确认操作被拒 (409 pending_swap_exists)",
+          code == 409 and dup["detail"]["error"] == "pending_swap_exists",
+          f"HTTP {code}")
+    code, replay = cli.call("POST", f"/reservations/{rid}/core-swaps", {
+        "operation_id": op_id,
+        "old_physical_core_id": old_core,
+        "new_physical_core_id": new_core,
+    })
+    check("同号同参数重试返回原操作 (replayed=true)",
+          code == 201 and replay.get("replayed") is True
+          and replay["operation_id"] == op_id, f"HTTP {code}")
+    code, mismatch = cli.call("POST", f"/reservations/{rid}/core-swaps", {
+        "operation_id": op_id,
+        "old_physical_core_id": bound_ids[1],
+        "new_physical_core_id": new_core,
+    })
+    check("同号不同参数重试被拒 (422)",
+          code == 422
+          and mismatch["detail"]["error"] == "operation_id_parameter_mismatch",
+          f"HTTP {code}")
+
+    # 5) 运行器先回报一个“其他结果”，操作继续待确认。
+    code, rep0 = cli.call(
+        "POST", f"/reservations/{rid}/core-swaps/{op_id}/report",
+        {"effective_cpuset": rsv["cpuset"] + "," + op["target_cpuset"]})
+    check("其他结果回报后操作继续待确认",
+          code == 200 and rep0.get("status") == "pending", f"HTTP {code}")
+
+    # 6) 回报与新清单完全一致 -> 确认换绑，旧核归还。
+    code, rep1 = cli.call(
+        "POST", f"/reservations/{rid}/core-swaps/{op_id}/report",
+        {"effective_cpuset": op["target_cpuset"]})
+    check("回报与新清单一致 -> confirmed，同时归还旧核",
+          code == 200 and rep1.get("status") == "confirmed"
+          and rep1.get("settled_this_report") is True, f"HTTP {code}")
+    _, got = cli.call("GET", f"/reservations/{rid}")
+    check("确认后预留 cpuset 更新为目标清单",
+          got["cpuset"] == op["target_cpuset"]
+          and got["logical_cpus"] == op["target_logical_cpus"]
+          and got.get("pending_core_swap") is None)
+    _, cap2 = cli.call("GET", "/capacity")
+    node2 = next(n for n in cap2["nodes"] if n["node_id"] == tid)
+    check("确认后空闲整核恢复（旧核归还、新核占用）",
+          node2["physical_cores_free"] == baseline_free
+          and old_core in node2["free_physical_core_ids"]
+          and new_core not in node2["free_physical_core_ids"]
+          and node2["pending_core_swaps"] == 0)
+
+    # 7) 再来一笔换绑，回报与原清单完全一致 -> 只归还新核（恢复原绑核）。
+    op2_id = op_id + "-back"
+    code, op2 = cli.call("POST", f"/reservations/{rid}/core-swaps", {
+        "operation_id": op2_id,
+        "old_physical_core_id": new_core,       # 当前绑核之一
+        "new_physical_core_id": old_core,       # 换回归还出来的旧核
+    })
+    check("第二笔换绑（恢复方向）创建成功", code == 201
+          and op2.get("status") == "pending", f"HTTP {code}")
+    code, rep2 = cli.call(
+        "POST", f"/reservations/{rid}/core-swaps/{op2_id}/report",
+        {"effective_cpuset": op2["original_cpuset"]})
+    check("回报与原清单一致 -> reverted，只归还新核、绑核不变",
+          code == 200 and rep2.get("status") == "reverted", f"HTTP {code}")
+    _, got = cli.call("GET", f"/reservations/{rid}")
+    check("回退后预留 cpuset 仍是确认后的绑核",
+          got["cpuset"] == op["target_cpuset"])
+    _, cap3 = cli.call("GET", "/capacity")
+    node3 = next(n for n in cap3["nodes"] if n["node_id"] == tid)
+    check("回退后新核归还，空闲整核回到确认后水平",
+          node3["physical_cores_free"] == node2["physical_cores_free"]
+          and old_core in node3["free_physical_core_ids"])
+
+    # 8) 旧回报不能结算后续换核：对已结算操作重复回报只回放原结果。
+    code, rep_old = cli.call(
+        "POST", f"/reservations/{rid}/core-swaps/{op_id}/report",
+        {"effective_cpuset": op["original_cpuset"]})
+    check("对已结算操作的旧回报只回放原结果 (replayed=true, 仍 confirmed)",
+          code == 200 and rep_old.get("replayed") is True
+          and rep_old.get("status") == "confirmed")
+
+    verify_global_invariants(cli, topology, "换核演示后")
+    # 清理演示单。
+    cli.call("POST", f"/reservations/{rid}/release")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -396,6 +563,8 @@ def main() -> int:
 
     tid, leftover, mem_q, rid = contention_demo(cli, topology)
     release_demo(cli, tid, leftover, mem_q, rid)
+
+    core_swap_demo(cli, topology)
 
     verify_global_invariants(cli, topology, "演示结束")
 

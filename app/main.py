@@ -13,10 +13,18 @@ from .allocator import AllocationError
 from .config import Settings
 from .schemas import (
     BatchReservationRequest,
+    CoreSwapRequest,
     StatusFilter,
+    SwapReportRequest,
     normalize_batch_payload,
 )
-from .service import NotFoundError, ReservationService, ServiceBusyError
+from .service import (
+    NotFoundError,
+    ReservationService,
+    ServiceBusyError,
+    SwapConflictError,
+    SwapValidationError,
+)
 from .topology import load_topology
 
 
@@ -83,6 +91,28 @@ def create_app(db_path: str | None = None,
             headers={"Retry-After": "1"},
         )
 
+    @app.exception_handler(SwapValidationError)
+    async def swap_validation_handler(_: Request, exc: SwapValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": {
+                "error": exc.code,
+                "message": exc.message,
+                **exc.extra,
+            }},
+        )
+
+    @app.exception_handler(SwapConflictError)
+    async def swap_conflict_handler(_: Request, exc: SwapConflictError):
+        return JSONResponse(
+            status_code=409,
+            content={"detail": {
+                "error": exc.code,
+                "message": exc.message,
+                **exc.extra,
+            }},
+        )
+
     # ---------- meta / topology / capacity ----------
 
     @app.get("/", tags=["meta"])
@@ -101,6 +131,13 @@ def create_app(db_path: str | None = None,
                 "release_reservation": "POST /reservations/{reservation_id}/release",
                 "get_batch": "GET /batches/{batch_id}",
                 "release_batch": "POST /batches/{batch_id}/release",
+                "create_core_swap":
+                    "POST /reservations/{reservation_id}/core-swaps",
+                "report_core_swap":
+                    "POST /reservations/{reservation_id}/core-swaps/{operation_id}/report",
+                "get_core_swap":
+                    "GET /reservations/{reservation_id}/core-swaps/{operation_id}",
+                "list_core_swaps": "GET /core-swaps",
             },
         }
 
@@ -178,6 +215,47 @@ def create_app(db_path: str | None = None,
     @app.post("/batches/{batch_id}/release", tags=["batches"])
     def release_batch(batch_id: str):
         return service.release_batch(batch_id)
+
+    # ---------- whole-core swap ----------
+
+    @app.post(
+        "/reservations/{reservation_id}/core-swaps",
+        status_code=201, tags=["core-swaps"],
+    )
+    def create_core_swap(reservation_id: str, payload: CoreSwapRequest):
+        return service.create_core_swap(
+            reservation_id=reservation_id,
+            operation_id=payload.operation_id,
+            old_physical_core_id=payload.old_physical_core_id,
+            new_physical_core_id=payload.new_physical_core_id,
+        )
+
+    @app.post(
+        "/reservations/{reservation_id}/core-swaps/{operation_id}/report",
+        tags=["core-swaps"],
+    )
+    def report_core_swap(reservation_id: str, operation_id: str,
+                         payload: SwapReportRequest):
+        return service.report_core_swap(
+            reservation_id=reservation_id,
+            operation_id=operation_id,
+            effective_cpuset=payload.effective_cpuset,
+        )
+
+    @app.get(
+        "/reservations/{reservation_id}/core-swaps/{operation_id}",
+        tags=["core-swaps"],
+    )
+    def get_core_swap(reservation_id: str, operation_id: str):
+        return service.get_core_swap(reservation_id, operation_id)
+
+    @app.get("/core-swaps", tags=["core-swaps"])
+    def list_core_swaps(
+        reservation_id: str | None = Query(default=None),
+        status: str | None = Query(
+            default=None, pattern="^(pending|confirmed|reverted)$"),
+    ):
+        return service.list_core_swaps(reservation_id, status)
 
     return app
 

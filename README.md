@@ -21,8 +21,9 @@
 | 放不下整批拒绝、占用照旧 | 规划失败抛 `AllocationError -> 409`，事务 `ROLLBACK`，不写 batch/reservation；测试断言容量视图逐字节不变 |
 | 返回各容器 CPU 列表和内存节点 | 每容器返回 `node_id`、`logical_cpus`（排序扁平列表）、`cpuset`（如 `0-1,16-17`）、`physical_cores` 明细 |
 | 支持按单释放 | `POST /reservations/{id}/release`（或 `DELETE /reservations/{id}`）；幂等；另送 `POST /batches/{id}/release` |
+| 容器争用时换掉预留单上的一颗整核 | `POST /reservations/{id}/core-swaps`：同 NUMA 节点空闲整核替换；待确认期间新旧双核都从容量扣除、预留查询仍显示原绑核；运行器 `.../report` 按最终生效 cpuset 结算（确认/回退/继续待确认） |
 | Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（`api` 服务 + `demo` profile 服务 + 命名卷） |
-| API 请求演示整批预留与并发争抢 | `demo/demo.py`（零三方依赖，20 项自检断言）、`demo/curl_examples.sh` |
+| API 请求演示整批预留、并发争抢与换核确认/恢复 | `demo/demo.py`（零三方依赖，40 项自检断言）、`demo/curl_examples.sh` |
 
 ---
 
@@ -39,10 +40,10 @@
 │   └── config.py        # 环境变量配置
 ├── topology/topology.json   # 随包演示拓扑：2 节点 × 8 物理核 × 2 线程 / 32GiB
 ├── demo/
-│   ├── demo.py              # 端到端演示 + 并发争抢 + 不变量自检
-│   ├── curl_examples.sh     # curl 手工请求演示
+│   ├── demo.py              # 端到端演示 + 并发争抢 + 整核换绑 + 不变量自检
+│   ├── curl_examples.sh     # curl 手工请求演示（含换核确认/恢复原绑核）
 │   └── sample_run.txt        # 一次真实运行的完整输出存档
-├── tests/                   # 30 个 pytest 用例（含真实 uvicorn HTTP 并发）
+├── tests/                   # 56 个 pytest 用例（含真实 uvicorn HTTP 并发与换核竞争）
 ├── Dockerfile
 ├── docker-compose.yml
 └── requirements*.txt
@@ -61,6 +62,9 @@ SQLite 表（启动自动建表，数据落在 `/data/numa.db` 命名卷）：
 - `reservations(reservation_id PK, batch_id FK, node_id, cores, memory_mb, status[active|released], ...)`
 - `reservation_cores(...)`：成交时物理核/逻辑 CPU 的**不可变快照**
 - `occupied_cores(core_pk PK, reservation_id FK)`：**当前占用权威表**，主键即整核互斥的最后防线
+- `core_swap_operations(operation_id PK, reservation_id FK, old/new_core_pk,
+  original/target_cpuset, status[pending|confirmed|reverted], last_reported_cpuset, ...)`：
+  换核操作台账；部分唯一索引保证“同一单至多一笔待确认”和“待确认新核不被他人选中”
 
 一次预留的临界区（`app/service.py` `create_batch`）：
 
@@ -94,7 +98,7 @@ docker compose up -d --build api
 curl http://127.0.0.1:8000/health
 # {"status":"ok"}
 
-# 一键端到端演示（整批预留 + 5 个栅栏并发批次争抢 + 按单释放，带 20 项断言）
+# 一键端到端演示（整批预留 + 栅栏并发批次争抢 + 按单释放 + 整核换绑，带 40 项断言）
 docker compose --profile demo run --rm demo
 
 # 或在宿主机直接跑（仅需 python3 标准库）
@@ -138,6 +142,9 @@ volumes:
 | `POST /reservations/{id}/release` | **按单释放**（重复释放 200 且 `changed=false`） |
 | `DELETE /reservations/{id}` | 同上的 REST 别名 |
 | `GET /batches/{id}` / `POST /batches/{id}/release` | 整批查询 / 整批释放（附加能力） |
+| `POST /reservations/{id}/core-swaps` | **整核换绑开单**：body 含 `operation_id`、`old_physical_core_id`、`new_physical_core_id`；201/409/422 |
+| `POST /reservations/{id}/core-swaps/{op_id}/report` | **运行器回报最终生效 cpuset**，据此确认/回退/继续待确认 |
+| `GET /reservations/{id}/core-swaps/{op_id}` / `GET /core-swaps` | 单笔换核操作查询 / 换核操作列表（可按 `reservation_id`、`status` 过滤） |
 
 字段兼容：核数接受 `cores`（另兼容 `core_count/num_cores/cpu_cores`）；
 内存接受 `memory_mb`（另兼容 `mem_mb/memory`，或 `memory_gb` 按 1024 换算）；
@@ -199,13 +206,96 @@ HTTP/1.1 409 Conflict
 
 ---
 
+## 5.1 整核换绑（容器与宿主机任务争用 CPU 时）
+
+值班员可对**有效（active）预留单**发起换核：把单上一颗整核替换为**同一 NUMA
+节点上的空闲整核**，内存照旧。换核是两阶段的异步操作：
+
+1. **开单（pending）**——`POST /reservations/{id}/core-swaps`，由值班员提供
+   `operation_id`（幂等键）、`old_physical_core_id`（必须在单上）、
+   `new_physical_core_id`（必须同节点且空闲）。接口立即返回换核后的**完整目标
+   cpuset** 与原 cpuset。同一单只允许一笔待确认操作。
+2. **等待改绑**——预留查询（`GET /reservations/{id}`、列表）**仍显示原绑核**，
+   同时附带 `pending_core_swap`；旧核仍在占用表、新核被换核单锁定，**两颗核都从
+   `/capacity` 与新批次的可用资源中扣除**（`free_*` 不含新核，另给
+   `pending_core_swaps` 计数）。待确认期间单笔或整批释放涉及该单时，**整次请求
+   拒绝（409 `pending_swap_blocks_release`）**。
+3. **运行器回报结算**——`POST .../core-swaps/{op_id}/report`，body 为
+   `{"effective_cpuset": "..."}`（接受内核 cpulist 语法或逗号分隔 CPU 号）：
+   - 与**新清单（target）完全一致** → `confirmed`：更新绑核（旧核归还、新核占用）；
+   - 与**原清单（original）完全一致** → `reverted`：绑核不动，只归还锁定的新核；
+   - 其他任何结果 → **继续 pending**，记录 `last_reported_cpuset`，稍后可再报。
+4. **持久化与续报**——操作全部落 SQLite，沿用同一拓扑重启后待确认单仍在，
+   运行器可继续凭 `operation_id` 回报。
+5. **幂等与防串单**——同 `operation_id` 同参数重试返回原操作（`replayed=true`）；
+   同号异参拒绝（422 `operation_id_parameter_mismatch`）；已结算操作上的旧回报
+   只回放原结果，**不能结算后续换核**（每笔换核操作号独立，按号匹配）。
+
+### 换核请求示例
+
+```bash
+# 1) 开单：把 rsv_xxx 上 node0 的物理核 0 换成空闲物理核 2
+curl -sS -X POST http://127.0.0.1:8000/reservations/rsv_xxx/core-swaps \
+  -H 'Content-Type: application/json' \
+  -d '{"operation_id":"swap-20261127-01",
+       "old_physical_core_id":0,
+       "new_physical_core_id":2}'
+```
+
+```json
+{
+  "operation_id": "swap-20261127-01",
+  "reservation_id": "rsv_xxx",
+  "node_id": 0,
+  "status": "pending",
+  "old_physical_core_id": 0,
+  "new_physical_core_id": 2,
+  "original_cpuset": "0-1,16-17",
+  "target_cpuset": "1-2,17-18",
+  "original_logical_cpus": [0, 1, 16, 17],
+  "target_logical_cpus": [1, 2, 17, 18],
+  "replayed": false
+}
+```
+
+```bash
+# 2) 等待期：容量里新旧双核都扣除；预留查询仍是原 cpuset
+curl -sS http://127.0.0.1:8000/capacity
+# node0: physical_cores_free 比开单前少 1，free_physical_core_ids 不含核 2，
+#         pending_core_swaps=1
+
+# 3) 运行器改绑完成后回报最终生效的完整 cpuset
+curl -sS -X POST \
+  http://127.0.0.1:8000/reservations/rsv_xxx/core-swaps/swap-20261127-01/report \
+  -H 'Content-Type: application/json' \
+  -d '{"effective_cpuset":"1-2,17-18"}'
+# -> status="confirmed"，预留 cpuset 更新为目标清单，旧核 0 归还空闲池
+
+# 若运行器最终仍跑在原绑核上，回报原清单即回退（只归还新核）：
+curl -sS -X POST \
+  http://127.0.0.1:8000/reservations/rsv_xxx/core-swaps/swap-20261127-01/report \
+  -H 'Content-Type: application/json' \
+  -d '{"effective_cpuset":"0-1,16-17"}'
+# -> status="reverted"
+```
+
+错误码：`old_core_not_on_reservation`（旧核不在单上，422）、
+`new_core_unknown_or_wrong_node`（新核不在同节点，422）、
+`new_core_not_free`（新核已占用或被别的待确认单锁定，422）、
+`pending_swap_exists`（同一单已有待确认操作，409）、
+`operation_id_parameter_mismatch`（同号异参，422）、
+`pending_swap_blocks_release`（待确认期间释放，409）、
+`invalid_cpuset`（回报 cpuset 无法解析，422）。
+
+---
+
 ## 6. 本地开发与自测
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 
-pytest -q                 # 30 passed
+pytest -q                 # 56 passed
 uvicorn app.main:app --reload
 python3 demo/demo.py
 ```
@@ -217,44 +307,62 @@ python3 demo/demo.py
 - API：成功返回 CPU/cpuset、整核兄弟齐全、两单 CPU 不相交、8 容器上限、422 校验、
   核不足/内存合计不足/同节点约束的整批 409 且容量不变、按单释放与幂等、404、
   batch 查询/释放、**重启进程后 SQLite 状态仍在**、灵活请求体与字段别名；
+- 换核（`tests/test_core_swap.py`，23 例）：开单返回完整目标 cpuset、等待期双核
+  扣除且查询保持原绑核、新批次拿不到锁定核、target/original/其他三种回报结算、
+  同号幂等与异参拒绝、同一单单笔待确认限制、旧回报不能结算后续换核、旧核不在单上/
+  新核跨节点或非空闲/被其他待确认单锁定的 422、待确认期单笔与整批释放 409、
+  已释放/不存在预留单的处理、回报格式校验、**重启后续报确认**、连续两次换绑的核
+  台账正确性；
 - 并发：16 线程抢 4 核恰好 4 胜 12 败；10 线程抢 2 核批次恰好 2 胜 8 败且败者无
   batch/reservation 落库；8 线程 2 秒“申请+随机释放”压力后 DB 不变量成立
-  （`occupied_cores` 数 = active 单核数总和、活动单逻辑 CPU 全局不重叠、节点内存不超卖）；
-  以及对**真实 uvicorn 临时端口**发起 8 个 HTTP 并发请求，恰好 4×201 / 4×409。
+  （`occupied_cores` 数 = active 单核数总和、活动单逻辑 CPU 全局不重叠、节点内存不超卖、
+  待确认换核新核不被占用且不被重复锁定）；对**真实 uvicorn 临时端口**发起 8 个 HTTP
+  并发请求，恰好 4×201 / 4×409；以及换核竞争三例（同单并发只成一笔、两单抢同一空闲
+  新核只成一笔、换核锁定核不被并发预留抢走）。
 
 ---
 
 ## 7. 实际验证结果（交付时执行）
 
-环境：Linux sandbox，Python 3.11.2；依赖安装在独立 target 目录
-（fastapi 0.165.0、uvicorn 0.54.0、pydantic 2.14.4、pytest 9.2.0、httpx 0.29.0）。
+环境：Linux sandbox，Python 3.11.2；沙箱无系统 pip，用 `get-pip.py` 在仓库内
+`.venv` 引导后安装依赖（fastapi 0.165.0、uvicorn 0.54.0、pydantic 2.14.4、
+pytest 9.2.0、httpx 0.29.0）。
 
-1. `pytest tests/ -q` → **30 passed**；并发用例连跑 5 轮均为 `4 passed`，无偶发失败。
-2. 用发行拓扑在 `127.0.0.1:8000` 实起 uvicorn，`python3 demo/demo.py` →
-   **20 项断言全部 PASS，退出码 0**；完整输出存于 `demo/sample_run.txt`。
-   同一 SQLite 库**重复运行演示**：先识别并释放上轮 7 个 `demo-*` 单，随后再次全过。
+1. `pytest tests/ -q` → **56 passed**；并发+换核用例连跑 3 轮均为 `30 passed`，无偶发失败。
+2. 用发行拓扑在 `127.0.0.1` 实起 uvicorn，`python3 demo/demo.py` →
+   **40 项断言全部 PASS，退出码 0**；完整输出存于 `docs/sample_run.txt`。
+   换核段实测覆盖：开单返回目标 cpuset、等待期 `/capacity` 空闲整核 −1 且
+   `pending_core_swaps=1`、预留查询保持原绑核、新批次 409、单笔/整批释放 409、
+   同号重试 `replayed=true`、异参 422、其他结果保持 pending、target 回报
+   `confirmed` 且旧核归还、original 回报 `reverted` 且只还新核、旧回报回放不串单。
 3. `bash demo/curl_examples.sh` 在全新库实例上实跑：整批 201、10 路 curl 并发争抢、
-   按单释放后 `/capacity` 数字与手工核算一致。
-4. `TOPOLOGY_SOURCE=sysfs` 在本机真实 `/sys`（1 节点 / 12 核 / 23513MiB）冒烟：
-   `/health` 200、2 核预留 201 返回 `cpuset=0-1`。
-5. 用 `requirements.txt` 在全新 target 目录干净安装并导入 `app.main:create_app` 成功；
-   `docker-compose.yml` 通过 YAML 解析，服务为 `api` + `demo(profile)` + 命名卷。
+   换核开单/等待期查余量/确认/反向开单回退（`confirmed` + `reverted` 各一笔）。
+4. **重启续报实测**：全新库开 pending 换核单后杀掉 uvicorn 并以同一 DB、同一拓扑
+   重启；`GET /reservations/{id}` 仍显示原绑核与 `pending_core_swap`、新核仍从
+   `/capacity` 扣除；运行器随后回报 target → `confirmed`、绑核更新、旧核归还。
+5. `docker-compose.yml` 通过 YAML 解析，服务为 `api` + `demo(profile)` + 命名卷；
+   Dockerfile 无需改动（应用代码与 demo 均已在镜像 COPY 范围内）。
 
 ## 8. 余项与已知限制（如实说明）
 
 - **本沙箱没有 docker / compose 可执行文件与守护进程，因此 `docker compose up`
   未在此环境实际跑过**；已做的替代验证：Compose YAML 解析通过、按 Dockerfile 的
-  pip 依赖在干净目录安装成功、并以等价启动命令 `uvicorn app.main:app --workers 1`
-  完成全部接口与演示自测。首次在装有 Docker 的机器上构建时需联网拉取
+  pip 依赖在干净 venv 安装成功、并以等价启动命令 `uvicorn app.main:app --workers 1`
+  完成全部接口、演示与重启续报自测。首次在装有 Docker 的机器上构建时需联网拉取
   `python:3.11-slim` 与 PyPI 包。
 - 默认 `topology/topology.json` 是**演示拓扑**（2×8 核），上线前应替换为真实
   `lscpu -e` / `numactl -H` 对应的数据，或改用 `TOPOLOGY_SOURCE=sysfs`。
-- 拓扑设计为部署期静态：SQLite 中已按拓扑初始化核表；更换拓扑建议
-  `docker compose down -v` 用新卷（或自行做迁移）。运行中热改拓扑未做迁移。
+- 换核续报依赖“同一拓扑”：`cores` 表在初始化时按拓扑 upsert，`core_pk` 由
+  SQLite AUTOINCREMENT 稳定分配；更换拓扑仍建议 `docker compose down -v` 用新卷，
+  运行中热改拓扑未做迁移（与既有约束一致）。
+- 待确认换核单没有超时自动取消机制：结算完全由运行器回报驱动，长期不回报时
+  新核会一直锁定。需要时可加运维侧“强制回退”接口（当前未做，避免值班 API 越权
+  篡改运行器视角的状态）。
 - 未实现鉴权/多租户/审计与 TLS；定位为受信内网值班 API。需要时应放在本地
   unix socket / mTLS 网关之后。
 - 内存只做 MiB 整数记账，不校验大页（hugepages）、内核保留或 `MemFree` 瞬时值；
-  它是“调度容量台账”，不是实际内存分配动作。CPU 也只返回 cpuset，不直接调用
-  cgroup/cpuset 写入——与容器编排对接（device plugin / cpuset cgroup）属于下一步。
+  它是“调度容量台账”，不是实际内存分配动作。换核**不动内存**（同节点替换）。
+  CPU 也只返回/结算 cpuset，不直接调用 cgroup/cpuset 写入——与容器编排对接
+  （device plugin / cpuset cgroup）属于下一步。
 - 分配策略目前是“低节点优先 + 回溯找可行解”，不做 NUMA 距离/功耗/碎片化优化；
   对 ≤8×4 的规模穷举成本可忽略。

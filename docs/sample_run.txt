@@ -1,4 +1,4 @@
-NUMA 预留 API 演示 -> http://127.0.0.1:18090
+NUMA 预留 API 演示 -> http://127.0.0.1:18094
 health: {'status': 'ok'}
   [PASS] 载入拓扑成功 -- source=file:/workspace/topology/topology.json nodes=2
   node0: 8 physical cores / 16 logical CPUs / 32768MB
@@ -13,13 +13,13 @@ health: {'status': 'ok'}
 步骤 1：整批预留 3 个容器（一次请求，全成或全败）
 ==============================================================================
   [PASS] 整批预留返回 201 -- HTTP 201
-  batch_id=batch_6f4e2112e974
+  batch_id=batch_833e9e4ae41a
   - demo-web     node=0 cores=2 mem=4096MB cpuset=0-1,16-17 cpus=[0, 1, 16, 17]
   - demo-db      node=1 cores=4 mem=16384MB cpuset=8-11,24-27 cpus=[8, 9, 10, 11, 24, 25, 26, 27]
   - demo-cache   node=0 cores=1 mem=2048MB cpuset=2,18 cpus=[2, 18]
 {
-  "reservation_id": "rsv_026f4e78658b",
-  "batch_id": "batch_6f4e2112e974",
+  "reservation_id": "rsv_b86a9369b073",
+  "batch_id": "batch_833e9e4ae41a",
   "container_name": "demo-web",
   "node_id": 0,
   "cores": 2,
@@ -48,7 +48,7 @@ health: {'status': 'ok'}
     }
   ],
   "status": "active",
-  "created_at": "2026-11-26T23:36:09.833397+00:00"
+  "created_at": "2026-11-27T21:23:19.643090+00:00"
 }
   [PASS] 返回了每个容器的 CPU 列表与内存节点
   [PASS] [开场批次后] 全局不变量：3 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
@@ -87,11 +87,11 @@ health: {'status': 'ok'}
   目标 node=0: 空闲整核=5, 空闲内存=26624MB
   每个并发批次需要 2 整核 + 4096MB；预计恰好 2 个批次成功、3 个失败
   并发结果: 201 x 2, 409 x 3, 其他 x 0
-    WIN  batch_5d372d170480 orders=['rsv_7261f7182fc9', 'rsv_86fd8e62b450'] cpusets=['5,21', '6,22']
+    LOSE HTTP 409 insufficient_capacity
+    WIN  batch_4cc0d231987c orders=['rsv_1eb2f93f8cd0', 'rsv_2b3d86ecb175'] cpusets=['3,19', '4,20']
     LOSE HTTP 409 insufficient_capacity
     LOSE HTTP 409 insufficient_capacity
-    LOSE HTTP 409 insufficient_capacity
-    WIN  batch_264ce9504fe1 orders=['rsv_8dc6aad25378', 'rsv_a65ad5a328bc'] cpusets=['3,19', '4,20']
+    WIN  batch_6605288ab7d1 orders=['rsv_beb1aac2a518', 'rsv_edcd18e405b7'] cpusets=['5,21', '6,22']
   [PASS] 恰好 2 个整批成功 -- actual 2
   [PASS] 恰好 3 个整批被拒(409) -- actual 3
   [PASS] 没有 5xx / 其他状态码
@@ -103,12 +103,39 @@ health: {'status': 'ok'}
 ==============================================================================
   [PASS] 释放前：2 核探测申请被拒(409) -- HTTP 409
   [PASS] 按单释放返回 200 且 changed=true -- HTTP 200
-  released order: rsv_7261f7182fc9 cpus=[5, 21] node=0
+  released order: rsv_1eb2f93f8cd0 cpus=[3, 19] node=0
   [PASS] 释放后该节点空闲整核恰好 +1 -- before=1, after=2
   [PASS] 释放后：同样的 2 核探测申请成功(201) -- HTTP 201
-  probe reservation=rsv_ee323ffbbc3f node=0 cpuset=5,7,21,23
+  probe reservation=rsv_a835ac715d05 node=0 cpuset=3,7,19,23
   [PASS] 重复释放同一单幂等 (200, changed=false) -- HTTP 200
   [PASS] 释放不存在的预留单 -> 404 -- HTTP 404
+
+==============================================================================
+步骤 5：整核换绑（开单 -> 等待期查余量 -> 回报确认 / 恢复原绑核）
+==============================================================================
+  [PASS] 换核演示预留 2 整核成功 (201) -- HTTP 201
+  reservation=rsv_32a39b02e23d node=1 原绑核=[12, 13] 原 cpuset=12-13,28-29；换 12 -> 14
+  [PASS] 换核单创建成功 (201, pending) -- HTTP 201
+  换核后完整 cpuset(目标): 13-14,29-30 target_cpus=[13, 14, 29, 30]
+  原绑核 cpuset(等待期查询仍显示): 12-13,28-29
+  [PASS] 等待改绑时预留查询仍显示原绑核
+  [PASS] 等待期新旧两颗核都从 /capacity 扣除（空闲 -1） -- free=1 locked_new_core=14
+  [PASS] 等待期新批次无法使用被锁定的新核 (409) -- HTTP 409
+  [PASS] 待确认单的单笔释放被整次拒绝 (409) -- HTTP 409
+  [PASS] 涉及待确认单的整批释放被整次拒绝 (409) -- HTTP 409
+  [PASS] 同一单第二笔待确认操作被拒 (409 pending_swap_exists) -- HTTP 409
+  [PASS] 同号同参数重试返回原操作 (replayed=true) -- HTTP 201
+  [PASS] 同号不同参数重试被拒 (422) -- HTTP 422
+  [PASS] 其他结果回报后操作继续待确认 -- HTTP 200
+  [PASS] 回报与新清单一致 -> confirmed，同时归还旧核 -- HTTP 200
+  [PASS] 确认后预留 cpuset 更新为目标清单
+  [PASS] 确认后空闲整核恢复（旧核归还、新核占用）
+  [PASS] 第二笔换绑（恢复方向）创建成功 -- HTTP 201
+  [PASS] 回报与原清单一致 -> reverted，只归还新核、绑核不变 -- HTTP 200
+  [PASS] 回退后预留 cpuset 仍是确认后的绑核
+  [PASS] 回退后新核归还，空闲整核回到确认后水平
+  [PASS] 对已结算操作的旧回报只回放原结果 (replayed=true, 仍 confirmed)
+  [PASS] [换核演示后] 全局不变量：8 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
   [PASS] [演示结束] 全局不变量：7 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
 
 ==============================================================================
@@ -133,7 +160,27 @@ health: {'status': 'ok'}
   [PASS] 释放后：同样的 2 核探测申请成功(201)
   [PASS] 重复释放同一单幂等 (200, changed=false)
   [PASS] 释放不存在的预留单 -> 404
+  [PASS] 换核演示预留 2 整核成功 (201)
+  [PASS] 换核单创建成功 (201, pending)
+  [PASS] 等待改绑时预留查询仍显示原绑核
+  [PASS] 等待期新旧两颗核都从 /capacity 扣除（空闲 -1）
+  [PASS] 等待期新批次无法使用被锁定的新核 (409)
+  [PASS] 待确认单的单笔释放被整次拒绝 (409)
+  [PASS] 涉及待确认单的整批释放被整次拒绝 (409)
+  [PASS] 同一单第二笔待确认操作被拒 (409 pending_swap_exists)
+  [PASS] 同号同参数重试返回原操作 (replayed=true)
+  [PASS] 同号不同参数重试被拒 (422)
+  [PASS] 其他结果回报后操作继续待确认
+  [PASS] 回报与新清单一致 -> confirmed，同时归还旧核
+  [PASS] 确认后预留 cpuset 更新为目标清单
+  [PASS] 确认后空闲整核恢复（旧核归还、新核占用）
+  [PASS] 第二笔换绑（恢复方向）创建成功
+  [PASS] 回报与原清单一致 -> reverted，只归还新核、绑核不变
+  [PASS] 回退后预留 cpuset 仍是确认后的绑核
+  [PASS] 回退后新核归还，空闲整核回到确认后水平
+  [PASS] 对已结算操作的旧回报只回放原结果 (replayed=true, 仍 confirmed)
+  [PASS] [换核演示后] 全局不变量：8 个有效预留
   [PASS] [演示结束] 全局不变量：7 个有效预留
 
-共 20 项检查，失败 0 项
+共 40 项检查，失败 0 项
 全部通过 ✅
