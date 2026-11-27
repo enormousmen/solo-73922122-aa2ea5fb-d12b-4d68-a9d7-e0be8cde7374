@@ -1,0 +1,47 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: numa-reservation-api:1.0.0
+    container_name: numa-reservation-api
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/numa.db
+      TOPOLOGY_SOURCE: file
+      TOPOLOGY_FILE: /app/topology/topology.json
+      # To read the real host topology instead of the shipped file, mount
+      # /sys read-only and set source=sysfs:
+      # TOPOLOGY_SOURCE: sysfs
+    volumes:
+      - numa-data:/data
+      # Alternative: real-host NUMA topology auto-detection.
+      # - /sys:/sys:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  # Runnable end-to-end demo (whole batch + concurrent contention).
+  #   docker compose --profile demo run --rm demo
+  demo:
+    image: numa-reservation-api:1.0.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    profiles: ["demo"]
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      DEMO_BASE_URL: http://api:8000
+    entrypoint: ["python", "/app/demo/demo.py"]
+    command: ["--base-url", "http://api:8000"]
+    restart: "no"
+
+volumes:
+  numa-data:

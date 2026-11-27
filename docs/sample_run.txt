@@ -1,0 +1,139 @@
+NUMA 预留 API 演示 -> http://127.0.0.1:18090
+health: {'status': 'ok'}
+  [PASS] 载入拓扑成功 -- source=file:/workspace/topology/topology.json nodes=2
+  node0: 8 physical cores / 16 logical CPUs / 32768MB
+  node1: 8 physical cores / 16 logical CPUs / 32768MB
+
+==============================================================================
+步骤 0：清理上一轮 demo-* 预留（逐个按单释放）
+==============================================================================
+  没有遗留 demo 预留
+
+==============================================================================
+步骤 1：整批预留 3 个容器（一次请求，全成或全败）
+==============================================================================
+  [PASS] 整批预留返回 201 -- HTTP 201
+  batch_id=batch_6f4e2112e974
+  - demo-web     node=0 cores=2 mem=4096MB cpuset=0-1,16-17 cpus=[0, 1, 16, 17]
+  - demo-db      node=1 cores=4 mem=16384MB cpuset=8-11,24-27 cpus=[8, 9, 10, 11, 24, 25, 26, 27]
+  - demo-cache   node=0 cores=1 mem=2048MB cpuset=2,18 cpus=[2, 18]
+{
+  "reservation_id": "rsv_026f4e78658b",
+  "batch_id": "batch_6f4e2112e974",
+  "container_name": "demo-web",
+  "node_id": 0,
+  "cores": 2,
+  "memory_mb": 4096,
+  "logical_cpus": [
+    0,
+    1,
+    16,
+    17
+  ],
+  "cpuset": "0-1,16-17",
+  "physical_cores": [
+    {
+      "physical_core_id": 0,
+      "logical_cpus": [
+        0,
+        16
+      ]
+    },
+    {
+      "physical_core_id": 1,
+      "logical_cpus": [
+        1,
+        17
+      ]
+    }
+  ],
+  "status": "active",
+  "created_at": "2026-11-26T23:36:09.833397+00:00"
+}
+  [PASS] 返回了每个容器的 CPU 列表与内存节点
+  [PASS] [开场批次后] 全局不变量：3 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
+
+==============================================================================
+步骤 2：超限与放不下 -> 422 / 409，整批拒绝且占用照旧
+==============================================================================
+  [PASS] 每批 9 个容器被校验拒绝 (422) -- HTTP 422
+  [PASS] 容量不足整批返回 409 -- insufficient_capacity
+  409 响应明细:
+{
+  "detail": {
+    "error": "insufficient_capacity",
+    "message": "insufficient NUMA-local capacity for the whole batch; no container was reserved",
+    "node_margin_at_attempt": [
+      {
+        "node_id": 0,
+        "free_cores_at_request": 5,
+        "free_memory_mb_at_request": 26624
+      },
+      {
+        "node_id": 1,
+        "free_cores_at_request": 4,
+        "free_memory_mb_at_request": 16384
+      }
+    ],
+    "hint": "whole batch rejected; existing reservations unchanged"
+  }
+}
+  [PASS] 拒绝后容量视图与之前完全一致
+  [PASS] 被拒批次没有任何半截预留落库 -- leaked=0
+
+==============================================================================
+步骤 3：栅栏并发争抢（每个请求都是 2 容器整批，全部钉到同一节点）
+==============================================================================
+  目标 node=0: 空闲整核=5, 空闲内存=26624MB
+  每个并发批次需要 2 整核 + 4096MB；预计恰好 2 个批次成功、3 个失败
+  并发结果: 201 x 2, 409 x 3, 其他 x 0
+    WIN  batch_5d372d170480 orders=['rsv_7261f7182fc9', 'rsv_86fd8e62b450'] cpusets=['5,21', '6,22']
+    LOSE HTTP 409 insufficient_capacity
+    LOSE HTTP 409 insufficient_capacity
+    LOSE HTTP 409 insufficient_capacity
+    WIN  batch_264ce9504fe1 orders=['rsv_8dc6aad25378', 'rsv_a65ad5a328bc'] cpusets=['3,19', '4,20']
+  [PASS] 恰好 2 个整批成功 -- actual 2
+  [PASS] 恰好 3 个整批被拒(409) -- actual 3
+  [PASS] 没有 5xx / 其他状态码
+  [PASS] [并发争抢后] 全局不变量：7 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
+  [PASS] 目标节点剩余整核数与算术一致 -- expect 1, actual 1
+
+==============================================================================
+步骤 4：按单释放 -> 余量精确归还 -> 之前放不下的申请成功
+==============================================================================
+  [PASS] 释放前：2 核探测申请被拒(409) -- HTTP 409
+  [PASS] 按单释放返回 200 且 changed=true -- HTTP 200
+  released order: rsv_7261f7182fc9 cpus=[5, 21] node=0
+  [PASS] 释放后该节点空闲整核恰好 +1 -- before=1, after=2
+  [PASS] 释放后：同样的 2 核探测申请成功(201) -- HTTP 201
+  probe reservation=rsv_ee323ffbbc3f node=0 cpuset=5,7,21,23
+  [PASS] 重复释放同一单幂等 (200, changed=false) -- HTTP 200
+  [PASS] 释放不存在的预留单 -> 404 -- HTTP 404
+  [PASS] [演示结束] 全局不变量：7 个有效预留 -- 无 CPU 重叠 / 整核线程齐全 / 核内+内存同节点 / 内存不超卖
+
+==============================================================================
+核对结果汇总
+==============================================================================
+  [PASS] 载入拓扑成功
+  [PASS] 整批预留返回 201
+  [PASS] 返回了每个容器的 CPU 列表与内存节点
+  [PASS] [开场批次后] 全局不变量：3 个有效预留
+  [PASS] 每批 9 个容器被校验拒绝 (422)
+  [PASS] 容量不足整批返回 409
+  [PASS] 拒绝后容量视图与之前完全一致
+  [PASS] 被拒批次没有任何半截预留落库
+  [PASS] 恰好 2 个整批成功
+  [PASS] 恰好 3 个整批被拒(409)
+  [PASS] 没有 5xx / 其他状态码
+  [PASS] [并发争抢后] 全局不变量：7 个有效预留
+  [PASS] 目标节点剩余整核数与算术一致
+  [PASS] 释放前：2 核探测申请被拒(409)
+  [PASS] 按单释放返回 200 且 changed=true
+  [PASS] 释放后该节点空闲整核恰好 +1
+  [PASS] 释放后：同样的 2 核探测申请成功(201)
+  [PASS] 重复释放同一单幂等 (200, changed=false)
+  [PASS] 释放不存在的预留单 -> 404
+  [PASS] [演示结束] 全局不变量：7 个有效预留
+
+共 20 项检查，失败 0 项
+全部通过 ✅

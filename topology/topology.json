@@ -1,0 +1,33 @@
+{
+  "$comment": "Shipped demo topology: 2 NUMA nodes, 8 physical cores per node, 2 hyperthreads per core (32 logical CPUs total), 32 GiB memory per node. Replace with the real host topology (up to 4 nodes).",
+  "nodes": [
+    {
+      "node_id": 0,
+      "memory_total_mb": 32768,
+      "cores": [
+        {"physical_core_id": 0, "logical_cpus": [0, 16]},
+        {"physical_core_id": 1, "logical_cpus": [1, 17]},
+        {"physical_core_id": 2, "logical_cpus": [2, 18]},
+        {"physical_core_id": 3, "logical_cpus": [3, 19]},
+        {"physical_core_id": 4, "logical_cpus": [4, 20]},
+        {"physical_core_id": 5, "logical_cpus": [5, 21]},
+        {"physical_core_id": 6, "logical_cpus": [6, 22]},
+        {"physical_core_id": 7, "logical_cpus": [7, 23]}
+      ]
+    },
+    {
+      "node_id": 1,
+      "memory_total_mb": 32768,
+      "cores": [
+        {"physical_core_id": 8, "logical_cpus": [8, 24]},
+        {"physical_core_id": 9, "logical_cpus": [9, 25]},
+        {"physical_core_id": 10, "logical_cpus": [10, 26]},
+        {"physical_core_id": 11, "logical_cpus": [11, 27]},
+        {"physical_core_id": 12, "logical_cpus": [12, 28]},
+        {"physical_core_id": 13, "logical_cpus": [13, 29]},
+        {"physical_core_id": 14, "logical_cpus": [14, 30]},
+        {"physical_core_id": 15, "logical_cpus": [15, 31]}
+      ]
+    }
+  ]
+}
